@@ -1,62 +1,107 @@
-# Local MoE across two Windows PCs over USB-C
+# Local MoE across two Windows PCs
 
-Status: **the AI stack is installed and verified on this PC. The USB-C link between the two PCs is NOT up yet** — see "Blocker" below.
+Status: **working.** Qwen3-30B-A3B runs across both machines, and the fastest way to run it
+(vs. the cluster way) is measured and wired into the launcher. The USB-C link between the two
+PCs is still not negotiating — see "Blocker" — so the cluster runs over Wi-Fi today.
 
-## What is actually installed here (there is no project code; this is a runtime setup)
+| Machine | Hardware | Role |
+|---|---|---|
+| A (main) | 64 GB RAM, RTX 3000 Ada Laptop 8 GB (`192.168.5.9`) | server, GPU attention, most experts |
+| B (worker) | 32 GB RAM, no GPU (`192.168.5.27`) | extra RAM over RPC, port 50052 |
+
+## What is actually installed (there is no project code; this is a runtime setup)
 
 | Thing | Value |
 |---|---|
 | Folder | `D:\local_ai` |
 | llama.cpp | build **b12835** (win CUDA 12.4) in `main/` |
-| Worker build | same **b12835** (win CPU) in `worker/` — must match exactly |
-| Model | `models\Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf` (17.28 GiB, MoE 30.5B total / 3B active) |
-| GPU | RTX 3000 Ada **Laptop, 8 GB** (8187 MiB, ~7 GB free) — not 12 GB |
+| Worker build | same **b12835** (win CPU) in `worker/` — RPC breaks across builds, keep them identical |
+| Model | `models\Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf` (17.28 GiB, MoE 30.5B total / 3B active, 48 layers) |
+| GPU | RTX 3000 Ada **Laptop, 8 GB** (8187 MiB) |
 | RPC server | `ggml-rpc-server.exe`, protocol v10.0.2, port 50052 |
 
-Measured on this PC (self-test, worker = localhost):
+## The split, and why the naive split is slow
 
-- model load ~14 s (cold), ~38 s through the full script path
-- generation **~27-29 tok/s**, prompt **~22-29 tok/s**
-- `llama-bench` with all layers on the RPC device: **23.9 tok/s**, proving cross-machine tensor offload works
-- backend line confirms `CUDA,RPC` together
+The model is 17.28 GiB, so it cannot be one blob in 8 GB of VRAM. Two different things can be
+placed separately:
 
-## Blocker: the two PCs are not linked
+- **attention / dense weights** — small, hit by *every* token. Belongs in VRAM.
+- **MoE expert weights** — ~90% of the model, but only ~3B params activate per token. Works fine
+  from system RAM, and only the 8 routed experts of each layer get read.
 
-`scripts\check-link.ps1` shows only the **USB4 Host Router** — no USB4 *Device Router* / peer. So Windows sees a USB4-capable port with nothing negotiated on it. There is no "Thunderbolt Networking" / USB4 adapter and no 169.254.x.x link-local IP for it.
+Measured, same model, same machine, 128-token prompt / 32-token generation (`llama-bench`):
+
+| Config | Prompt tok/s | Gen tok/s |
+|---|---|---|
+| GPU offload only, no MoE split (`-ngl 99`) — overflows VRAM, thrashes | 32.97 | **8.52** |
+| CPU only (`-ngl 0`) | 27.92 | 15.33 |
+| All experts in RAM, attention on GPU (`-ngl 99 -ncmoe 48`) | 68.75 | 24.51 |
+| **16 layers of experts in VRAM (`-ngl 99 -ncmoe 32`)** | **94.55** | **35.73** |
+| `-ncmoe 30` | 99.52 | 34.24 |
+| `-ncmoe 28` / `26` — past the VRAM edge, falls off a cliff | 33.52 / 34.78 | 35.81 / 30.68 |
+| Cluster, 12 whole layers on the worker (`--rpc … -ngl 99 -ts 3,1`) | 6.80 | **12.65** |
+| Cluster, 8 layers' expert tensors on the worker (`-ncmoe 48 -ot …=RPC0`) | 27.82 | **2.24** |
+
+Two hard lessons from that table:
+
+1. **`-ngl 99` alone is the worst option** — llama.cpp crams what it can into 8 GB and streams the
+   rest over PCIe every token. Always pair it with `-ncmoe`.
+2. **Never put MoE expert tensors on the RPC worker.** Expert routing sends many small slices per
+   token, so a Wi-Fi round trip per slice collapses to 2.2 tok/s. Only whole layers survive the
+   network, and even those are 3x slower than just using this PC.
+
+So the second PC adds **capacity** (it can hold a model bigger than 64 GB), not speed. On Wi-Fi it
+is a net loss; expect it to become genuinely additive only over USB4/TB at 40 Gbps.
+
+## Run it
+
+Fastest (one PC, no worker): `scripts\start-main.cmd`
+→ GPU attention + 64 GB RAM experts. Real server, 16k context: **~36 tok/s generation**,
+~95 tok/s prompt, ~6 s load, 7.8 GB VRAM used.
+
+Cluster (both PCs):
+
+1. Copy `worker-bundle.zip` to the other PC (32 GB, no GPU), extract so `worker\` and `scripts\`
+   sit together. Start `scripts\start-worker.cmd`, leave the window open.
+2. On the worker, allow the port once (Admin PowerShell):
+   `New-NetFirewallRule -DisplayName "llama RPC" -Direction Inbound -Protocol TCP -LocalPort 50052 -Action Allow`
+3. On this PC: `scripts\start-main.cmd 192.168.5.27`
+   (adds `--rpc` and waits ~3 min while ~4 GB of layers cross the network)
+
+Either way, open `http://127.0.0.1:8080` — chat UI, OpenAI-compatible API at `/v1`.
+
+Self-test with no second PC: `scripts\start-worker.cmd` then `scripts\start-main.cmd 127.0.0.1`.
+
+## Blocker: the two PCs are not linked by USB-C
+
+`scripts\check-link.ps1` shows only the **USB4 Host Router** — no USB4 *Device Router* / peer, and
+no Thunderbolt Networking adapter. Windows sees a USB4-capable port with nothing negotiated on it.
 
 Fix in this order:
 
-1. **Cable.** Needs a USB4 / Thunderbolt 3/4 **40 Gbps data** cable. Most USB-C cables sold for charging are USB 2.0 (480 Mbps) and cannot carry the link.
-2. **Both ports must be USB4/TB.** Plug the cable in, then check `Thunderbolt Control Center` (Microsoft Store) — approve the connected device, set to "Always connect".
+1. **Cable.** Needs a USB4 / Thunderbolt 3/4 **40 Gbps data** cable. Most USB-C cables are USB 2.0
+   (480 Mbps) and cannot carry the link.
+2. **Both ports must be USB4/TB.** Plug in, then check `Thunderbolt Control Center` — approve the
+   device, set "Always connect".
 3. Install/repair **Intel Thunderbolt / USB4 drivers** on both PCs, reboot.
 4. Re-run `scripts\check-link.ps1`. You want a new adapter at 10–40 Gbps, then static IPs:
    - Main: `169.254.10.1 / 255.255.255.0`
    - Worker: `169.254.10.2 / 255.255.255.0`
    - no gateway
 
-**Fallback while the cable is sorted:** both PCs on the same Wi-Fi/LAN works with the exact same commands — just use that IP instead. Wi-Fi 6E at 2.4 Gbps is slower than USB4 but usable; prompt processing suffers most.
+## Tuning knobs
 
-## Run it
+- `-ncmoe 32` — how many of the 48 layers keep their experts in system RAM. **Lower = more experts
+  in VRAM = faster, until VRAM overflows** (28 was already past the edge). Raise it if you get
+  out-of-memory; lower it only after confirming VRAM headroom with `nvidia-smi`.
+- `-c 16384` — context. At 16k the KV cache is ~1.6 GB; drop to `8192` to free ~0.8 GB for experts.
+- `--load-mode none` — loads weights into RAM instead of mmap. Worth it here: faster generation
+  (~27.7 vs ~17.1 tok/s at 1700-token depth), slightly slower prompt (~83 vs ~95 tok/s).
+- `-fa on` — flash attention, on.
+- Worker `-t 12` in `scripts\start-worker.cmd` — raise to that CPU's physical core count.
 
-1. Copy `worker-bundle.zip` to the other PC (32 GB, no GPU), extract it there so `worker\` and `scripts\` sit together. Start `scripts\start-worker.cmd`, leave the window open.
-2. On the worker PC, allow the port once (Admin PowerShell):
-   `New-NetFirewallRule -DisplayName "llama RPC" -Direction Inbound -Protocol TCP -LocalPort 50052 -Action Allow`
-3. On this PC:
-   - `powershell -File scripts\find-worker.ps1` (scan the link subnet), or `scripts\check-link.ps1 -Target <ip>`
-   - `scripts\start-main.cmd <worker-ip>`
-4. Open `http://127.0.0.1:8080` — chat UI. OpenAI-compatible API at `http://127.0.0.1:8080/v1`.
+## Reality check
 
-Self-test with no second PC: `scripts\start-worker.cmd` then `scripts\start-main.cmd 127.0.0.1`.
-
-## Tuning knobs in `scripts\start-main.cmd`
-
-- `-ts 3,1` — 75% of layers local GPU / 25% worker. `2,1` moves more to the worker (slower, more VRAM headroom); `5,1` keeps more on the GPU.
-- `-c 16384` — context. Drop to `8192` if you run out of memory.
-- `-fa on` — flash attention, already enabled.
-- Worker `-t 12` in `scripts\start-worker.cmd` — raise to physical core count of that CPU.
-
-## Expected performance reality
-
-Only ~8 GB of the 17.3 GiB model fits in VRAM, so the rest streams from system RAM every token. That is why generation sits around 27–29 tok/s rather than GPU speed, and prompt processing is the weak spot. The second PC adds **capacity** (bigger model, longer context), not speed — its CPU layers are the slowest link, so keep `-ts` biased toward the local GPU.
-
-If you want more speed rather than more capacity: `gpt-oss-20b` (MXFP4, ~12 GB) runs mostly on the 8 GB card and is noticeably faster than a 30B split across two CPUs.
+~8 GB of VRAM caps how much expert traffic the GPU can take; the rest is read from 64 GB of RAM,
+so ~36 tok/s is close to this machine's ceiling for a 30B-A3B Q4. For more speed rather than more
+capacity, `gpt-oss-20b` (MXFP4, ~12 GB) fits mostly in VRAM and is noticeably faster.
