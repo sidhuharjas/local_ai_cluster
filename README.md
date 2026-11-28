@@ -39,8 +39,13 @@ Measured, same model, same machine, 128-token prompt / 32-token generation (`lla
 | **16 layers of experts in VRAM (`-ngl 99 -ncmoe 32`)** | **94.55** | **35.73** |
 | `-ncmoe 30` | 99.52 | 34.24 |
 | `-ncmoe 28` / `26` — past the VRAM edge, falls off a cliff | 33.52 / 34.78 | 35.81 / 30.68 |
-| Cluster, 12 whole layers on the worker (`--rpc … -ngl 99 -ts 3,1`) | 6.80 | **12.65** |
+| Cluster, 12 whole layers on the worker (`--rpc … -ngl 99 -ts 3,1`) | 64.29 | **12.10** |
+| Cluster, only 8 whole layers on the worker (`--rpc … -ngl 99 -ts 5,1`) | 64.96 | **12.21** |
 | Cluster, 8 layers' expert tensors on the worker (`-ncmoe 48 -ot …=RPC0`) | 27.82 | **2.24** |
+
+(The `-ncmoe 32` row reads 35.7–36.5 tok/s while other work is running on the machine and
+**40.1 tok/s with it idle**; re-measured on a quiet box, `-ncmoe 34` gives 38.8 and `-ncmoe 36`
+gives 37.2, so 32 is still the right setting.)
 
 Two hard lessons from that table:
 
@@ -50,8 +55,27 @@ Two hard lessons from that table:
    token, so a Wi-Fi round trip per slice collapses to 2.2 tok/s. Only whole layers survive the
    network, and even those are 3x slower than just using this PC.
 
-So the second PC adds **capacity** (it can hold a model bigger than 64 GB), not speed. On Wi-Fi it
-is a net loss; expect it to become genuinely additive only over USB4/TB at 40 Gbps.
+So the second PC adds **capacity** (it can hold a model bigger than 64 GB), not speed.
+
+### Why the pool cannot be faster, in numbers
+
+Three measurements pin this down:
+
+| Measurement | Result | What it rules out |
+|---|---|---|
+| 12 layers on the worker vs 8 layers (`-ts 3,1` → `-ts 5,1`) | 12.10 → 12.21 tok/s | **B's CPU is not the limit** — cutting its work by a third changed nothing |
+| Round trip to the router vs to the worker | 1 ms vs 5 ms | it is ~4 ms per exchange on the worker's hop, not bandwidth (link is 6 GHz, RSSI −31, 2402 Mbps) |
+| Prompt vs generation on the cluster | 64 tok/s vs 12 tok/s | one round trip serves a whole 128-token batch, but every single *token* pays the round trips again |
+
+Generation costs ~83 ms/token on the cluster against ~25 ms/token locally, and the worker's own
+compute accounts for almost none of that gap — it is round-trip overhead. Even on a zero-latency
+link the cluster would run A's 36 layers (~19 ms) plus B's 8–12 layers (~10–20 ms) *serially*, which
+at best ties doing all 48 layers here in 25 ms. **A serial pipeline cannot beat its fastest member**,
+so pooling pays only when the model does not fit in one machine.
+
+To shrink the loss anyway, run `scripts\tune-wifi-latency.cmd` on **both** PCs. It turns off Wi-Fi
+power saving (the worker's hop costs 4 ms more than the router's) and prints the round trip before
+and after. Every 1 ms removed is worth roughly 10 ms per token; `-Restore` puts the defaults back.
 
 ## Run it
 
@@ -67,6 +91,9 @@ Cluster (both PCs):
    `New-NetFirewallRule -DisplayName "llama RPC" -Direction Inbound -Protocol TCP -LocalPort 50052 -Action Allow`
 3. On this PC: `scripts\start-main.cmd 192.168.5.27`
    (adds `--rpc` and waits ~3 min while ~4 GB of layers cross the network)
+
+Before benchmarking the cluster, run `scripts\tune-wifi-latency.cmd` on both PCs — see
+"Why the pool cannot be faster" for why latency, not CPU, is what you are fighting.
 
 Either way, open `http://127.0.0.1:8080` — chat UI, OpenAI-compatible API at `/v1`.
 

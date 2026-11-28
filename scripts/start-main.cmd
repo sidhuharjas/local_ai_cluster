@@ -34,8 +34,10 @@ if not "%WORKER_IP%"=="127.0.0.1" (
 )
 echo [main] cluster mode: worker %WORKER_IP%:%RPC_PORT%
 REM -ts 3,1 : ~75%% of layers on the local GPU, ~25%% on the worker's CPU.
-REM Measured ~12.7 tok/s here -- SLOWER than local mode, because every token now
-REM makes network round trips. It exists so a model too big for 64 GB still loads.
+REM Measured 12.1 tok/s (12.2 with -ts 5,1) against 40.1 for local mode. Giving the
+REM worker LESS work does not speed it up, so the worker's CPU is not the limit --
+REM the round trips are. Run scripts\tune-wifi-latency.cmd on both PCs to cut them.
+REM This path exists so a model too big for 64 GB still loads, not to go faster.
 "%ROOT%\main\llama-server.exe" -m "%MODEL%" --rpc %WORKER_IP%:%RPC_PORT% -ngl 99 -ts 3,1 -c 16384 -fa on --host 127.0.0.1 --port 8080 --cache-prompt
 goto done
 
