@@ -1,0 +1,15 @@
+# Model weights (17+ GiB) — download separately, never commit
+models/
+*.gguf
+*.ggml
+*.safetensors
+
+# llama.cpp binaries — per-machine downloads, must match build b12835
+main/
+worker/
+bin/
+
+# Logs and temp files
+logs/
+*.log
+*.tmp
